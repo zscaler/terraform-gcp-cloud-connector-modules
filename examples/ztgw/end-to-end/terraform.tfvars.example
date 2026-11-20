@@ -1,0 +1,88 @@
+# ==============================================================================
+# Zscaler Zero Trust Gateway (ZTGW) on GCP — End-to-End Reference Configuration
+#
+# Instructions:
+#   1. Copy this file to terraform.tfvars:
+#        cp terraform.tfvars.example terraform.tfvars
+#   2. Fill in your environment-specific values below.
+#   3. Run:
+#        terraform init
+#        terraform apply
+# ==============================================================================
+
+# --- 1. Customer GCP Environment ----------------------------------------------
+# The GCP project where your workloads and VPC networks reside.
+customer_project_id = "my-customer-gcp-project"
+
+# GCP region where both the ZTGW and the workload VPC are located.
+region = "us-central1"
+
+# Prefix used when naming consumer-side resources (e.g. ztgw-nsi, acme-corp-ztgw).
+deploy_key = "ztgw-nsi"
+
+
+# --- 2. Zscaler OneAPI / Zidentity Credentials -------------------------------
+# Your Zscaler OneAPI Client ID & Secret (generated in Zscaler Admin Portal / Zidentity).
+client_id     = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+client_secret = "your_zscaler_oneapi_client_secret_here"
+
+# Your organization's Zscaler tenant vanity domain (e.g. acme for acme.zslogin.net).
+vanity_domain = "acme"
+
+# Zscaler Cloud name: zscaler, zscalerbeta, zscalerone, zscalertwo, zscalerthree.
+cloud = "zscaler"
+
+# Optional: Custom login domain override if different from cloud default.
+# login_domain = "zslogin.net"
+
+# Optional: Set to true if deploying from an environment with corporate TLS inspection (e.g. ZCC or firewall proxy).
+# insecure_skip_verify = false
+
+
+# --- 3. Gateway Configuration ------------------------------------------------
+# Name for your ZTGW instance in the Zscaler portal.
+gateway_name = "gcp-ztgw-us-central1"
+
+# Descriptive location name in the Zscaler cloud (defaults to Unified-GCP-<region> if null).
+location_name = "Corporate-GCP-US-Central"
+
+# Availability zones in the target region (minimum 2 zones required for HA).
+availability_zones = [
+  "us-central1-a",
+  "us-central1-b"
+]
+
+
+# --- 4. Workload VPCs to Onboard ---------------------------------------------
+# Define the VPC networks whose traffic should be steered into the ZTGW.
+#
+# Map key (e.g. workload-vpc, analytics-vpc) is a label used for resource naming.
+# network_name must match the exact name of an existing VPC network in GCP.
+vpcs = {
+  workload-vpc = {
+    network_name = "prod-workload-network"
+
+    # Traffic steering: ["0.0.0.0/0"] intercepts all internet/outbound egress to Zscaler.
+    egress_destinations = [
+      "0.0.0.0/0"
+    ]
+
+    # REQUIRED bypass destinations when egress_destinations is ["0.0.0.0/0"].
+    # Traffic to these destinations skips Zscaler and uses native GCP VPC routing:
+    #   - Your own VPC subnet range (intra-VPC traffic)
+    #   - GCP IAP TCP forwarding range (35.235.240.0/20) for SSH access
+    #   - GCP Health Checkers (35.191.0.0/16, 130.211.0.0/22)
+    #   - Private Google APIs (199.36.153.8/30, 199.36.153.4/30)
+    egress_bypass_destinations = [
+      "10.0.0.0/16",      # Replace with your VPC subnet CIDR
+      "35.235.240.0/20",  # GCP Identity-Aware Proxy (IAP)
+      "35.191.0.0/16",    # GCP Health Checkers
+      "130.211.0.0/22",   # Legacy GCP Health Checkers
+      "199.36.153.8/30",  # private.googleapis.com
+      "199.36.153.4/30",  # restricted.googleapis.com
+    ]
+
+    # Optional: Log all intercepted firewall decisions in Cloud Logging
+    enable_firewall_logging = false
+  }
+}

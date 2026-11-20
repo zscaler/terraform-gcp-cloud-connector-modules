@@ -1,0 +1,96 @@
+# Copy this file to terraform.tfvars and fill in your deployment-specific
+# values.
+
+# GCP project where the NSI plumbing will be created.
+project_id = "your-gcp-project-id"
+region     = "us-central1"
+
+# Naming prefix. All resource names derive from this.
+deploy_key = "ztgw-nsi"
+
+# Intercept Deployment Group resource ID provided by Zscaler.
+intercept_deployment_group = "projects/<zscaler-project>/locations/global/interceptDeploymentGroups/<idg-name>"
+
+# --- VPCs to onboard -------------------------------------------------------
+#
+# The vpcs map takes one entry per VPC that should get an IEG association
+# (and, if it supplies rules, a firewall policy). One shared IEG + Security
+# Profile + Security Profile Group is created across every entry; per-VPC
+# associations and firewall policies fan out from there.
+#
+# Map keys (vpc-1, vpc-2, ...) are labels only — they become resource-name
+# suffixes (${deploy_key}-fp-<key>, ${deploy_key}-eg-<key>). Rename them to
+# whatever's meaningful to your setup (e.g. prod-us-west1, data-plane,
+# acme-corp-hub). They do NOT imply any topology or relationship between
+# the VPCs; each entry is onboarded independently.
+#
+# See README.md for the two common topology shapes (independent VPCs vs
+# transit-VPC / hub-and-spoke) and which entries to include in each.
+#
+# Field guide (direction is baked into every field name):
+#   * ingress_sources             — SOURCE CIDRs of ingress traffic to steer to ZS.
+#   * egress_destinations         — DESTINATION CIDRs of egress traffic to steer to ZS.
+#                                    ["0.0.0.0/0"] = classic POV pattern (all outbound → ZS).
+#   * ingress_allow_sources       — Trusted ingress sources allowed without inspection.
+#   * egress_bypass_destinations  — Destinations that should SKIP interception
+#                                    (higher-priority allow rule). Required when
+#                                    egress_destinations = ["0.0.0.0/0"] — see README.
+#
+# ---------------------------------------------------------------------------
+
+vpcs = {
+  vpc-1 = {
+    network_name = "your-existing-vpc"
+
+    # POV pattern: intercept every outbound flow. curl -v ipinfo.io from a
+    # workload in this VPC should show a Zscaler egress IP after apply.
+    egress_destinations = ["0.0.0.0/0"]
+
+    # REQUIRED companion to egress_destinations = ["0.0.0.0/0"]: without this
+    # list, IAP SSH return traffic, GCP health checkers, and private-Google-API
+    # calls all get steered to ZS and their return paths break. Replace the
+    # first CIDR with your VPC's own subnet.
+    egress_bypass_destinations = [
+      "10.0.0.0/24",     # your VPC subnet — intra-VPC (bastion ↔ workload)
+      "35.235.240.0/20", # IAP TCP forwarding return path
+      "35.191.0.0/16",   # GCP health checkers
+      "130.211.0.0/22",  # legacy GCP health-check range
+      "199.36.153.8/30", # private.googleapis.com
+      "199.36.153.4/30", # restricted.googleapis.com
+    ]
+
+    # Uncomment if you also want to intercept ingress traffic to this VPC:
+    # ingress_sources = ["10.0.0.0/24"]
+  }
+
+  # --- Additional VPCs (independent-egress pattern) ------------------------
+  # Uncomment to onboard more VPCs. Each entry gets its own firewall policy
+  # attached to that VPC. The IEG + Security Profile + SPG are all shared.
+  # Use this when each VPC handles its own outbound egress (own Cloud NAT,
+  # own routes) — NOT for hub-and-spoke where spokes route through a hub.
+  #
+  # vpc-2 = {
+  #   network_name        = "your-second-vpc"
+  #   egress_destinations = ["0.0.0.0/0"]
+  #   egress_bypass_destinations = [
+  #     "10.1.0.0/24",     # this VPC's own subnet
+  #     "35.235.240.0/20", "35.191.0.0/16", "130.211.0.0/22",
+  #     "199.36.153.8/30", "199.36.153.4/30",
+  #   ]
+  # }
+  #
+  # vpc-3 = {
+  #   network_name        = "your-third-vpc"
+  #   egress_destinations = ["0.0.0.0/0"]
+  #   egress_bypass_destinations = [
+  #     "10.2.0.0/24",
+  #     "35.235.240.0/20", "35.191.0.0/16", "130.211.0.0/22",
+  #     "199.36.153.8/30", "199.36.153.4/30",
+  #   ]
+  # }
+  #
+  # # IEG-attached, no firewall policy yet — add CIDRs later to activate rules:
+  # vpc-4 = {
+  #   network_name = "your-fourth-vpc"
+  # }
+}
