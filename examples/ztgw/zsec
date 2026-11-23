@@ -411,7 +411,7 @@ deploy_consumer      = ${DEPLOY_CONSUMER}
 insecure_skip_verify = ${INSECURE_VERIFY}
 
 gateway_name         = "${ZTGW_NAME}"
-location_name        = "Unified-GCP-${GCP_REGION}"
+location_name        = "Unified-${ZTGW_NAME}"
 availability_zones   = ["${GCP_REGION}-a", "${GCP_REGION}-b"]
 
 client_id            = "${CLIENT_ID}"
