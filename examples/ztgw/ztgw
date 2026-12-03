@@ -1292,9 +1292,6 @@ def run_terraform(action: str, target_cloud: str = ""):
     # 2. Run action
     cmd = ["terraform", f"-chdir={active_dir}", action]
     if action == "apply":
-        should_proceed = check_tenant_pending_activation(tfvars_file)
-        if not should_proceed:
-            sys.exit(0)
         cmd.append("-auto-approve")
     elif action == "destroy":
         print(f"{BOLD}Teardown Scope for {platform_name.upper()}:{RESET}")
@@ -1373,6 +1370,9 @@ def run_terraform(action: str, target_cloud: str = ""):
                     print(f"\n{RED}✗ Authentication Error: Failed to export active STS credentials for profile '{active_profile}'.{RESET}", flush=True)
                     print(f"  Please run: {CYAN}aws sso login --profile {active_profile}{RESET} and retry.\n", flush=True)
                     sys.exit(1)
+
+    print(f"--> Executing: {' '.join(cmd)}\n", flush=True)
+    sys.stdout.flush()
 
     try:
         subprocess.run(cmd, env=env, check=True)
