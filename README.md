@@ -89,3 +89,28 @@ deployment. They also do not include a bastion or workload hosts deployed. See [
 ### **Custom Deployment Template with Internal Load Balancer (ILB)**
 
 Use the [**Custom Deployment Template with ILB**](examples/cc_ilb) to deploy your Cloud Connector in new or existing VPCs and load balance traffic across multiple Cloud Connectors. Zscaler\'s recommended deployment method is Internal Load Balancer (ILB). ILB distributes traffic across multiple Cloud Connectors and achieves high availability. Optionally includes ZPA DNS zone forward resolver capability.
+
+---
+
+## **Zero Trust Gateway (ZTGW) Deployments**
+
+Zscaler Managed Zero Trust Gateway (ZTGW) on Google Cloud delivers managed outbound security directly through native Google Cloud Network Security Integration (NSI) without managing virtual appliances, MIGs, or Internal Load Balancers.
+
+### **ZTGW Architecture**
+* **Fully Managed:** The Cloud Connector cluster and Intercept Deployment Group (IDG) are provisioned and operated by Zscaler inside Zscaler's Dataplane project.
+* **Native Terraform Provider:** Powered by the official `zscaler/ztc` provider (`resource "ztc_zero_trust_gateway"`).
+* **Google Cloud NSI Integration:** Customer VPCs attach via Intercept Endpoint Groups (IEG), Custom Security Profiles, and global network firewall policy rules.
+
+### **ZTGW Modules**
+| Module | Path | Purpose |
+| :--- | :--- | :--- |
+| **`gateway-gcp`** | [`modules/terraform-ztgw-gateway-gcp`](modules/terraform-ztgw-gateway-gcp) | Provisions ZTGW via native ZTC provider and outputs the IDG URI. |
+| **`nsi-consumer-gcp`** | [`modules/terraform-ztgw-nsi-consumer-gcp/nsi-consumer`](modules/terraform-ztgw-nsi-consumer-gcp/nsi-consumer) | Wires customer VPCs to ZTGW via Google Cloud Network Security Integration across 1..N VPCs. |
+
+### **ZTGW Examples**
+| Directory | Mode | Description |
+| :--- | :--- | :--- |
+| [`examples/ztgw/end-to-end`](examples/ztgw/end-to-end) | **Full (3-in-1)** | Complete automated deployment of ZTGW + customer VPC NSI plumbing in a single apply. |
+| [`examples/ztgw/gateway-only`](examples/ztgw/gateway-only) | **ZTGW Only** | Dedicated reference for InfoSec teams creating central gateways. |
+| [`examples/ztgw/consumer-brownfield`](examples/ztgw/consumer-brownfield) | **Consumer Only** | For Application teams connecting existing VPCs (**Zero Zscaler keys required**). |
+| [`examples/ztgw/poc-sandbox`](examples/ztgw/poc-sandbox) | **POC Sandbox** | Self-contained POC testbed (creates test VPC + Cloud NAT + Bastion + Workload VM). |
