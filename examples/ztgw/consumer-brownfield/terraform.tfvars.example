@@ -1,0 +1,45 @@
+# ==============================================================================
+# GCP ZTGW Consumer-Brownfield Reference Configuration
+#
+# Attaches existing customer VPCs to an existing Zscaler Intercept Deployment
+# Group (IDG). Requires ZERO Zscaler OneAPI credentials.
+# ==============================================================================
+
+# Target Customer GCP Project and Region
+project_id = "my-customer-gcp-project"
+region     = "us-central1"
+deploy_key = "ztgw-nsi"
+
+# ------------------------------------------------------------------------------
+# 1. Zscaler Intercept Deployment Group (IDG) URI (REQUIRED)
+#
+# Provided by InfoSec / Zscaler Admin Portal (or output from gateway-only).
+# Format: projects/<zscaler-dataplane-project>/locations/global/interceptDeploymentGroups/<idg-name>
+# ------------------------------------------------------------------------------
+intercept_deployment_group = "projects/unified-ztgw-qa-dp/locations/global/interceptDeploymentGroups/ztgw-27166595-7159-idg"
+
+# ------------------------------------------------------------------------------
+# 2. Customer Workload VPC Networks to Intercept
+# ------------------------------------------------------------------------------
+vpcs = {
+  workload-vpc = {
+    network_name = "my-existing-workload-network"
+
+    # Steer all internet egress (0.0.0.0/0) through Zscaler ZTGW
+    egress_destinations = [
+      "0.0.0.0/0"
+    ]
+
+    # Destinations that bypass Zscaler (use native Google Cloud VPC routing):
+    egress_bypass_destinations = [
+      "10.0.0.0/16",      # Internal VPC Subnet (replace with your subnet CIDR)
+      "35.235.240.0/20",  # GCP Identity-Aware Proxy (IAP) for SSH
+      "35.191.0.0/16",    # GCP Health Checkers
+      "130.211.0.0/22",   # Legacy GCP Health Checkers
+      "199.36.153.8/30",  # private.googleapis.com
+      "199.36.153.4/30",  # restricted.googleapis.com
+    ]
+
+    enable_firewall_logging = false
+  }
+}

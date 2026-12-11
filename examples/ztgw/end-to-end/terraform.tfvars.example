@@ -1,0 +1,64 @@
+# ==============================================================================
+# Zscaler Zero Trust Gateway (ZTGW) on GCP — End-to-End Reference Configuration
+# ==============================================================================
+
+# --- 1. Customer GCP Environment ----------------------------------------------
+customer_project_id = "my-customer-gcp-project"
+region              = "us-central1"
+deploy_key          = "ztgw-nsi"
+
+# Deployment mode toggles (both default to true for complete 1-step deployment)
+deploy_ztgw     = true
+deploy_consumer = true
+
+
+# --- 2. Zscaler OneAPI Credentials (Only needed if deploy_ztgw = true) -------
+client_id     = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+client_secret = "your_zscaler_oneapi_client_secret_here"
+vanity_domain = "acme"
+cloud         = "zscaler"  # or beta, zscalerbeta, zscalerone, zscalertwo, zscalerthree
+
+# GCP IAM Principals authorized to bind IEG to this gateway's IDG
+iam_principals = [
+  {
+    type  = "SERVICE_ACCOUNT"
+    value = "ztgw-deployer@my-customer-gcp-project.iam.gserviceaccount.com"
+  }
+]
+
+
+# --- 3. Gateway Configuration (Only needed if deploy_ztgw = true) ------------
+gateway_name  = "gcp-ztgw-us-central1"
+location_name = "Unified-gcp-ztgw-us-central1"
+
+availability_zones = [
+  "us-central1-a",
+  "us-central1-b"
+]
+
+
+# --- 4. Intercept Deployment Group URI (Only needed if deploy_ztgw = false) ---
+# When deploy_ztgw is true, the IDG is automatically populated from the gateway.
+# If deploy_ztgw is false (consumer-only), supply an existing IDG URI here:
+# intercept_deployment_group = "projects/unified-ztgw-qa-dp/locations/global/interceptDeploymentGroups/ztgw-XXXXXXXX-XXXX-idg"
+
+
+# --- 5. Workload VPCs to Intercept --------------------------------------------
+vpcs = {
+  workload-vpc = {
+    network_name        = "prod-workload-network"
+    egress_destinations = ["0.0.0.0/0"]  # Intercept all internet egress to Zscaler
+
+    # Destinations that bypass Zscaler (use native Google Cloud VPC routing):
+    egress_bypass_destinations = [
+      "10.0.0.0/16",      # Internal VPC Subnet (replace with your subnet CIDR)
+      "35.235.240.0/20",  # GCP Identity-Aware Proxy (IAP) for SSH
+      "35.191.0.0/16",    # GCP Health Checkers
+      "130.211.0.0/22",   # Legacy GCP Health Checkers
+      "199.36.153.8/30",  # private.googleapis.com
+      "199.36.153.4/30",  # restricted.googleapis.com
+    ]
+
+    enable_firewall_logging = false
+  }
+}

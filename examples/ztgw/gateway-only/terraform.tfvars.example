@@ -1,0 +1,38 @@
+# ==============================================================================
+# Zscaler ZTGW on GCP — Gateway-Only Reference Configuration
+# ==============================================================================
+
+region       = "us-central1"
+gateway_name = "gcp-ztgw-central-gateway"
+location_name = "Unified-gcp-ztgw-central-gateway"
+
+# Zscaler OneAPI Credentials
+client_id     = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+client_secret = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+vanity_domain = "acme"
+cloud         = "zscaler"
+
+# High Availability Availability Zones
+availability_zones = [
+  "us-central1-a",
+  "us-central1-b"
+]
+
+# Customer GCP Project IDs authorized to attach to this gateway
+customer_project_ids = [
+  "customer-workload-project-123"
+]
+
+# GCP IAM Principals authorized to bind IEG to this gateway's IDG
+iam_principals = [
+  {
+    type  = "SERVICE_ACCOUNT"
+    value = "ztgw-deployer@customer-workload-project-123.iam.gserviceaccount.com"
+  },
+  {
+    type  = "GROUP"
+    value = "network-admins@example.com"
+  }
+]
+
+auto_activate_pending = true
