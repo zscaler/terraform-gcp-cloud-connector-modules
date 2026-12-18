@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""
+ztgw — Interactive CLI and Orchestrator for Zscaler Unified ZTGW (GCP & AWS).
+
+Zero external dependencies (pure Python standard library).
+Provides a modern, delightful CLI experience for first-time users, POCs,
+and field engineers, on top of pure native Terraform.
+
+Commands:
+  ./ztgw configure   Interactive guided setup with topology selection (Dedicated, Shared, Hub-and-Spoke)
+  ./ztgw plan        Run terraform plan for the selected cloud
+  ./ztgw apply       Provision ZTGW + consumer VPC plumbing in one shot
+  ./ztgw destroy     Cleanly tear down consumer plumbing and deprovision ZTGW
+  ./ztgw output      Show Terraform outputs (Endpoint / IDG, egress IPs)
+"""
+
+import getpass
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+# ANSI Colors
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+CYAN = "\033[96m"
+RED = "\033[91m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+CONFIG_CACHE = os.path.join(REPO_ROOT, ".ztgw-config.json")
+
+
+def banner():
+    print(f"\n{GREEN}{BOLD}============================================================{RESET}")
+    print(f"{GREEN}{BOLD}       Zscaler Zero Trust Gateway (ZTGW) Engine (GCP)       {RESET}")
+    print(f"{GREEN}{BOLD}          Dedicated • Shared • Hub-and-Spoke Topologies     {RESET}")
+    print(f"{GREEN}{BOLD}============================================================{RESET}\n")
+
+
+def check_terraform_installed():
+    local_tf = os.path.join(REPO_ROOT, "bin", "terraform")
+    if os.path.isfile(local_tf) and os.access(local_tf, os.X_OK):
+        bin_dir = os.path.join(REPO_ROOT, "bin")
+        if bin_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+
+    if not shutil.which("terraform"):
+        print(f"{RED}ERROR: 'terraform' binary not found on your PATH.{RESET}")
+        print("Please install Terraform (https://developer.hashicorp.com/terraform/install):")
+        print("  Linux (Debian/Ubuntu):  sudo apt-get install terraform")
+        print("  Linux (RHEL/CentOS):    sudo dnf install terraform")
+        print("  macOS:                  brew install hashicorp/tap/terraform")
+        print("  Windows:                choco install terraform\n")
+        sys.exit(1)
+
+
+def prompt_input(prompt: str, default: str = None, secret: bool = False) -> str:
+    default_hint = f" [{CYAN}{default}{RESET}]" if default else ""
+    full_prompt = f"{BOLD}{prompt}{RESET}{default_hint}: "
+    try:
+        if secret:
+            if sys.stdin.isatty():
+                val = getpass.getpass(full_prompt).strip()
+            else:
+                val = sys.stdin.readline().strip()
+        else:
+            val = input(full_prompt).strip()
+    except EOFError:
+        return default or ""
+    return val if val else (default if default else "")
+
+
+def build_ssl_context(insecure: bool = False) -> ssl.SSLContext:
+    if insecure or os.environ.get("INSECURE_SKIP_VERIFY", "").lower() in ("true", "1", "yes"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    ctx = ssl.create_default_context()
+
+    # 1. Try certifi if installed in Python environment
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+        return ctx
+    except (ImportError, Exception):
+        pass
+
+    # 2. Check standard cross-platform and Linux/Unix CA trust stores
+    ca_candidates = [
+        # Explicit user/system environment overrides
+        os.environ.get("SSL_CERT_FILE"),
+        os.environ.get("REQUESTS_CA_BUNDLE"),
+        os.environ.get("CURL_CA_BUNDLE"),
+        # Debian / Ubuntu / Alpine / Arch / Gentoo / Google Cloud Shell
+        "/etc/ssl/certs/ca-certificates.crt",
+        # RedHat / CentOS / Rocky / Alma / Amazon Linux / Fedora
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        # openSUSE / SLES
+        "/etc/ssl/ca-bundle.pem",
+        # FreeBSD / OpenBSD / NetBSD
+        "/usr/local/share/certs/ca-root-nss.crt",
+        "/etc/ssl/cert.pem",
+        # macOS Homebrew (Intel & Apple Silicon)
+        "/opt/homebrew/etc/ca-certificates/cert.pem",
+        "/usr/local/etc/ca-certificates/cert.pem",
+        "/usr/local/etc/openssl/cert.pem",
+    ]
+    for ca_path in ca_candidates:
+        if ca_path and os.path.isfile(ca_path):
+            try:
+                ctx.load_verify_locations(cafile=ca_path)
+                return ctx
+            except Exception:
+                pass
+    return ctx
+
+
+def validate_oneapi_credentials(vanity: str, cloud: str, client_id: str, client_secret: str, login_domain_override: str = "") -> tuple:
+    print(f"\n{CYAN}--> Pre-flight check: Validating Zscaler OneAPI credentials...{RESET}")
+    cloud = cloud.lower()
+    login_domain_map = {
+        "beta": "zsloginbeta.net",
+        "zscalerbeta": "zsloginbeta.net",
+        "gov": "zidentitygov.net",
+        "zscalergov": "zidentitygov.net",
+        "govus": "zidentitygov.us",
+    }
+    login_domain = login_domain_override or login_domain_map.get(cloud, "zslogin.net")
+    token_url = f"https://{vanity}.{login_domain}/oauth2/v1/token"
+
+    data = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(token_url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+
+    # 1. Try standard SSL verification
+    ctx = build_ssl_context(insecure=False)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            if "access_token" in body:
+                print(f"{GREEN}✓ Authentication successful with Zscaler OneAPI!{RESET}\n")
+                return True, False
+    except Exception as e:
+        err_str = str(e)
+        if "CERTIFICATE_VERIFY_FAILED" in err_str or "certificate verify failed" in err_str:
+            print(f"{YELLOW}⚠ Standard SSL verify failed (corporate TLS inspection / ZCC detected). Retrying in proxy mode...{RESET}")
+            insecure_ctx = build_ssl_context(insecure=True)
+            try:
+                with urllib.request.urlopen(req, context=insecure_ctx, timeout=15) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    if "access_token" in body:
+                        print(f"{GREEN}✓ Authentication successful (corporate proxy mode: insecure_skip_verify = true enabled){RESET}\n")
+                        return True, True
+            except Exception as e2:
+                print(f"{RED}✗ Pre-flight validation failed: {e2}{RESET}\n")
+                return False, False
+        else:
+            print(f"{RED}✗ Pre-flight validation failed: {e}{RESET}")
+            print(f"{YELLOW}Please double-check your Client ID, Secret, and Vanity domain.{RESET}\n")
+            return False, False
+    return False, False
+
+
+def get_active_cloud_dir(interactive: bool = False, target_arg: str = "") -> tuple:
+    mode = "end-to-end"
+    if os.path.exists(CONFIG_CACHE):
+        try:
+            with open(CONFIG_CACHE, "r") as f:
+                c = json.load(f)
+                saved_dir = c.get("scenario_dir", "")
+                if saved_dir and os.path.exists(os.path.join(REPO_ROOT, saved_dir, "terraform.tfvars")):
+                    return "gcp", os.path.join(REPO_ROOT, saved_dir)
+                dmode = str(c.get("deploy_mode", "1"))
+                mode_map = {
+                    "1": "end-to-end",
+                    "2": "gateway-only",
+                    "3": "consumer-brownfield",
+                    "4": "poc-sandbox"
+                }
+                candidate = mode_map.get(dmode, "end-to-end")
+                if os.path.exists(os.path.join(REPO_ROOT, candidate, "terraform.tfvars")):
+                    return "gcp", os.path.join(REPO_ROOT, candidate)
+        except Exception:
+            pass
+
+    for candidate in ["end-to-end", "gateway-only", "consumer-brownfield", "poc-sandbox"]:
+        if os.path.exists(os.path.join(REPO_ROOT, candidate, "terraform.tfvars")):
+            return "gcp", os.path.join(REPO_ROOT, candidate)
+
+    target_platform = "gcp"
+    return target_platform, os.path.join(REPO_ROOT, mode)
+
+
+# --- GCP Discovery -----------------------------------------------------------
+def discover_gcp_vpcs(project_id: str) -> list:
+    """Returns list of VPC dicts: [{name, autoCreateSubnetworks}, ...] or falls back to plain names."""
+    if not shutil.which("gcloud"):
+        return []
+    try:
+        cmd = ["gcloud", "compute", "networks", "list", f"--project={project_id}", "--format=json(name,autoCreateSubnetworks)"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            if isinstance(data, list) and data:
+                return data
+        cmd_simple = ["gcloud", "compute", "networks", "list", f"--project={project_id}", "--format=value(name)"]
+        res_simple = subprocess.run(cmd_simple, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res_simple.returncode == 0:
+            return [{"name": line.strip()} for line in res_simple.stdout.splitlines() if line.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def discover_gcp_subnets(project_id: str, vpc_name: str, region: str = "") -> list:
+    """Returns list of Subnet dicts: [{name, ipCidrRange, region}, ...] in selected VPC."""
+    if not shutil.which("gcloud"):
+        return []
+    try:
+        cmd = [
+            "gcloud", "compute", "networks", "subnets", "list",
+            f"--project={project_id}",
+            f"--filter=network ~ /{vpc_name}$",
+            "--format=json(name,ipCidrRange,region.basename())"
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            if isinstance(data, list) and data:
+                if region:
+                    return sorted(data, key=lambda s: 0 if s.get("region") == region else 1)
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def discover_gcp_zones(project_id: str, region: str) -> list:
+    """Returns list of active zone names in the specified region."""
+    if not shutil.which("gcloud"):
+        return []
+    try:
+        cmd = ["gcloud", "compute", "zones", "list", f"--project={project_id}", f"--filter=region:( {region} )", "--format=value(name)"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res.returncode == 0:
+            zones = [z.strip() for z in res.stdout.splitlines() if z.strip()]
+            return sorted(zones)
+    except Exception:
+        pass
+    return []
+
+
+# --- GCP Project Resolution & Permission Checks ------------------------------
+def resolve_gcp_project() -> tuple:
+    """Auto-detects active gcloud account and project, asks for confirmation, or allows selection/manual input."""
+    active_account = ""
+    active_project = ""
+    if shutil.which("gcloud"):
+        try:
+            res_acc = subprocess.run(["gcloud", "config", "get-value", "account"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            if res_acc.returncode == 0:
+                active_account = res_acc.stdout.strip()
+            res_prj = subprocess.run(["gcloud", "config", "get-value", "project"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            if res_prj.returncode == 0:
+                active_project = res_prj.stdout.strip()
+        except Exception:
+            pass
+
+    if active_project:
+        acc_str = f" (Account: {active_account})" if active_account else ""
+        confirm = prompt_input(f"Detected active GCP Project '{active_project}'{acc_str}. Use this project? (y/n)", default="y")
+        if confirm.lower() in ("y", "yes"):
+            print(f"{GREEN}✓ Using GCP Project: {active_project}{RESET}\n")
+            return active_project, active_account
+
+    # List available projects if gcloud is logged in
+    projects = []
+    if shutil.which("gcloud"):
+        try:
+            res = subprocess.run(["gcloud", "projects", "list", "--format=value(projectId)", "--limit=20"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+            if res.returncode == 0:
+                projects = [p.strip() for p in res.stdout.splitlines() if p.strip()]
+        except Exception:
+            pass
+
+    if projects:
+        print(f"\n{BOLD}Available GCP Projects on system:{RESET}")
+        for idx, prj in enumerate(projects, 1):
+            print(f"  [{idx}] {prj}")
+        choice = prompt_input("Select project number or enter Project ID", default=projects[0])
+        try:
+            selected = projects[int(choice) - 1]
+        except Exception:
+            selected = choice
+        print(f"{GREEN}✓ Using GCP Project: {selected}{RESET}\n")
+        return selected, active_account
+    else:
+        return prompt_input("Primary GCP Project ID"), active_account
+
+
+def verify_gcp_permissions(project_id: str):
+    """Performs a pre-flight IAM and API check for GCP access."""
+    print(f"{CYAN}--> Checking GCP permissions for project '{project_id}'...{RESET}")
+    if not shutil.which("gcloud"):
+        print(f"{YELLOW}⚠ 'gcloud' CLI not found. Skipping GCP permission pre-flight check.{RESET}")
+        print(f"  Required roles: roles/compute.networkAdmin and roles/networksecurity.admin\n")
+        return
+
+    try:
+        cmd = ["gcloud", "compute", "networks", "list", f"--project={project_id}", "--limit=1", "--format=value(name)"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res.returncode == 0:
+            print(f"{GREEN}✓ GCP project access and compute permissions verified on '{project_id}'{RESET}\n")
+        else:
+            print(f"{YELLOW}⚠ Notice: Could not query networks on '{project_id}'. Ensure roles/compute.networkAdmin and roles/networksecurity.admin are granted.{RESET}\n")
+    except Exception:
+        print(f"{YELLOW}ℹ Permission pre-check skipped. Proceeding...{RESET}\n")
+
+
+def discover_gcp_zones(project: str, region: str) -> list:
+    """Dynamically queries available zones for the given GCP region to prevent hardcoding non-existent zones (e.g. us-east1-a)."""
+    try:
+        cmd = ["gcloud", "compute", "zones", "list", f"--filter=region:({region})", f"--project={project}", "--format=value(name)"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
+        if res.returncode == 0:
+            zones = [z.strip() for z in res.stdout.splitlines() if z.strip()]
+            if len(zones) >= 2:
+                return zones[:2]
+    except Exception:
+        pass
+    # Safe fallbacks if gcloud query fails
+    if region == "us-east1":
+        return ["us-east1-b", "us-east1-c"]
+    elif region == "southamerica-east1":
+        return ["southamerica-east1-a", "southamerica-east1-b"]
+    return [f"{region}-a", f"{region}-b"]
+
+
+# --- AWS Profiles & Discovery ------------------------------------------------
+def check_gcp_vpc_enforcement_order(project_id: str, vpc_name: str):
+    """Checks if GCP VPC has networkFirewallPolicyEnforcementOrder = BEFORE_CLASSIC_FIREWALL."""
+    if not shutil.which("gcloud"):
+        return
+    try:
+        cmd = ["gcloud", "compute", "networks", "describe", vpc_name, f"--project={project_id}", "--format=value(networkFirewallPolicyEnforcementOrder)"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res.returncode == 0:
+            order = res.stdout.strip()
+            if order and order != "BEFORE_CLASSIC_FIREWALL":
+                print(f"\n{YELLOW}⚠ Notice: VPC '{vpc_name}' has networkFirewallPolicyEnforcementOrder = '{order}'.{RESET}")
+                print(f"  For Google Cloud NSI to evaluate firewall policy rules before classic VPC rules, run:")
+                print(f"  {CYAN}gcloud compute networks update {vpc_name} --project={project_id} --network-firewall-policy-enforcement-order=BEFORE_CLASSIC_FIREWALL{RESET}\n")
+    except Exception:
+        pass
+
+
+def configure_gcp(client_id, client_secret, vanity, cloud, insecure_skip_verify: bool = False, deploy_mode: str = "1"):
+    mode_map = {
+        "1": "end-to-end",
+        "2": "gateway-only",
+        "3": "consumer-brownfield",
+        "4": "poc-sandbox"
+    }
+    scenario_dir = mode_map.get(deploy_mode, "end-to-end")
+    target_dir = os.path.join(REPO_ROOT, scenario_dir)
+    tfvars_file = os.path.join(target_dir, "terraform.tfvars")
+
+    deploy_ztgw = deploy_mode in ("1", "2")
+    deploy_consumer = deploy_mode in ("1", "3")
+
+    existing_idg = ""
+    if deploy_mode in ("3", "4") or not deploy_ztgw:
+        print(f"\n{BOLD}Consumer Configuration{RESET}")
+        existing_idg = prompt_input("Existing ZTGW Intercept Deployment Group URI (projects/.../locations/global/interceptDeploymentGroups/...)")
+
+    print(f"\n{BOLD}Deployment Topology Selection:{RESET}")
+    print("  [1] Dedicated (1:1)       — Protect a single workload VPC (Isolated)")
+    print(f"      {CYAN}• 1 Gateway per VPC: Zero cross-VPC blast radius, independent scaling.{RESET}")
+    print("  [2] Shared (Multi-VPC)    — Protect multiple VPCs/projects with one shared ZTGW")
+    print(f"      {CYAN}• Maximum cost efficiency: 1 gateway shared across VPCs via Google NSI without peering.{RESET}")
+    print("  [3] Hub-and-Spoke         — Protect a Central Inspection Hub VPC (Peering / NCC)")
+    print(f"      {CYAN}• Spoke VPCs route through a central inspection transit hub before reaching ZTGW.{RESET}")
+    topo_choice = prompt_input("Select Topology", default="1")
+
+    print(f"\n{BOLD}Google Cloud Environment Settings{RESET}")
+    primary_project, _ = resolve_gcp_project()
+    verify_gcp_permissions(primary_project)
+    region = prompt_input("GCP Region", default="us-central1")
+    zones = discover_gcp_zones(primary_project, region)
+    deploy_key = prompt_input("Deployment prefix tag (deploy_key)", default="ztgw-nsi")
+    gateway_name = prompt_input("ZTGW Name", default=f"gcp-ztgw-{region}") if deploy_ztgw else "existing-ztgw"
+
+    vpcs_config = ""
+    if deploy_consumer:
+        discovered = discover_gcp_vpcs(primary_project)
+        if topo_choice == "2":
+            vpc_names_raw = prompt_input("Enter VPC network names to attach (comma-separated)", default=discovered[0] if discovered else "vpc-1,vpc-2")
+            vpc_names = [v.strip() for v in vpc_names_raw.split(",") if v.strip()]
+            for v in vpc_names:
+                vpcs_config += f"""  "{v}" = {{
+    network_name        = "{v}"
+    egress_destinations = ["0.0.0.0/0"]
+    egress_bypass_destinations = [
+      "10.0.0.0/16",
+      "35.235.240.0/20",
+      "35.191.0.0/16",
+      "130.211.0.0/22",
+      "199.36.153.8/30",
+      "199.36.153.4/30"
+    ]
+    enable_firewall_logging = false
+  }}
+"""
+        elif topo_choice == "3":
+            hub_vpc = prompt_input("Central Inspection Hub VPC network name", default=discovered[0] if discovered else "hub-vpc")
+            spoke_cidrs = prompt_input("Internal Spoke Subnet CIDR(s) to bypass Zscaler (comma-separated)", default="10.0.0.0/8")
+            spoke_list = [c.strip() for c in spoke_cidrs.split(",") if c.strip()]
+            spoke_bypass_json = json.dumps(spoke_list + ["35.235.240.0/20", "35.191.0.0/16", "130.211.0.0/22", "199.36.153.8/30", "199.36.153.4/30"])
+
+            vpcs_config = f"""  inspection-hub-vpc = {{
+    network_name        = "{hub_vpc}"
+    egress_destinations = ["0.0.0.0/0"]
+    egress_bypass_destinations = {spoke_bypass_json}
+    enable_firewall_logging = false
+  }}
+"""
+        else:
+            if discovered:
+                print(f"\n{CYAN}Discovered existing VPC networks in {primary_project}:{RESET}")
+                for idx, vpc_entry in enumerate(discovered, 1):
+                    v_name = vpc_entry["name"] if isinstance(vpc_entry, dict) else vpc_entry
+                    mode = " (custom subnets)" if isinstance(vpc_entry, dict) and not vpc_entry.get("autoCreateSubnetworks", True) else ""
+                    print(f"  [{idx}] {v_name}{mode}")
+                first_name = discovered[0]["name"] if isinstance(discovered[0], dict) else discovered[0]
+                vpc_choice = prompt_input("Select VPC number or enter name", default=first_name)
+                try:
+                    num = int(vpc_choice)
+                    vpc_name = discovered[num - 1]["name"] if isinstance(discovered[num - 1], dict) else discovered[num - 1]
+                except Exception:
+                    vpc_name = vpc_choice
+            else:
+                print(f"{YELLOW}ℹ GCP discovery unavailable or returned no VPCs. Defaulting to manual input.{RESET}")
+                vpc_name = prompt_input("Name of existing Workload VPC network", default="default")
+
+            # Check networkFirewallPolicyEnforcementOrder
+            check_gcp_vpc_enforcement_order(primary_project, vpc_name)
+
+            # Discover Subnets in selected VPC
+            discovered_subnets = discover_gcp_subnets(primary_project, vpc_name, region)
+            default_cidr = "10.0.0.0/16"
+            if discovered_subnets:
+                print(f"\n{CYAN}Discovered subnets in VPC '{vpc_name}':{RESET}")
+                for idx, s in enumerate(discovered_subnets, 1):
+                    s_reg = f" (Region: {s.get('region')})" if s.get("region") else ""
+                    print(f"  [{idx}] {s['name']} — CIDR: {s.get('ipCidrRange')}{s_reg}")
+                default_cidr = discovered_subnets[0].get("ipCidrRange", "10.0.0.0/16")
+
+            subnet_cidr = prompt_input("Your internal VPC Subnet CIDR (to bypass Zscaler)", default=default_cidr)
+            vpcs_config = f"""  workload-vpc = {{
+    network_name        = "{vpc_name}"
+    egress_destinations = ["0.0.0.0/0"]
+    egress_bypass_destinations = [
+      "{subnet_cidr}",
+      "35.235.240.0/20",  # GCP Identity-Aware Proxy (IAP)
+      "35.191.0.0/16",    # GCP Health Checkers
+      "130.211.0.0/22",   # Legacy GCP Health Checkers
+      "199.36.153.8/30",  # private.googleapis.com
+      "199.36.153.4/30"   # restricted.googleapis.com
+    ]
+    enable_firewall_logging = false
+  }}
+"""
+
+    iam_principals_block = "iam_principals = []\n"
+    if deploy_ztgw:
+        print(f"\n{BOLD}GCP IAM Authorization for Intercept Deployment Group:{RESET}")
+        print(f"{CYAN}Specify GCP Service Account(s) or identities authorized to bind Intercept Endpoint Groups to this gateway.{RESET}")
+        detected_sa = f"{primary_project}@appspot.gserviceaccount.com"
+        sa_input = prompt_input(f"GCP Service Account or User email [press Enter to default to '{detected_sa}']", default=detected_sa)
+        if sa_input.strip():
+            p_type = "SERVICE_ACCOUNT" if ("gserviceaccount.com" in sa_input or sa_input.startswith("sa:") or "developer" in sa_input) else "USER"
+            clean_val = sa_input[3:] if sa_input.startswith("sa:") else sa_input.strip()
+            iam_principals_block = f"""iam_principals = [
+  {{
+    type  = "{p_type}"
+    value = "{clean_val}"
+  }}
+]
+"""
+
+    if deploy_mode == "2":
+        content = f"""# Auto-generated by ./ztgw configure for GCP (Mode 2: Gateway Only)
+region                = "{region}"
+gateway_name          = "{gateway_name}"
+location_name         = "{gateway_name}"
+availability_zones    = {json.dumps(zones, indent=2)}
+customer_project_ids  = ["{primary_project}"]
+
+{iam_principals_block}
+client_id             = "{client_id}"
+client_secret         = "{client_secret}"
+vanity_domain         = "{vanity}"
+cloud                 = "{cloud}"
+"""
+    elif deploy_mode == "3":
+        content = f"""# Auto-generated by ./ztgw configure for GCP (Mode 3: Consumer Brownfield)
+project_id                 = "{primary_project}"
+region                     = "{region}"
+deploy_key                 = "{deploy_key}"
+intercept_deployment_group = "{existing_idg}"
+
+vpcs = {{
+{vpcs_config}}}
+"""
+    elif deploy_mode == "4":
+        content = f"""# Auto-generated by ./ztgw configure for GCP (Mode 4: POC Sandbox)
+project_id                 = "{primary_project}"
+region                     = "{region}"
+zone                       = "{zones[0]}"
+deploy_key                 = "{deploy_key}"
+intercept_deployment_group = "{existing_idg}"
+"""
+    else:
+        content = f"""# Auto-generated by ./ztgw configure for GCP (Mode 1: End-to-End)
+customer_project_id  = "{primary_project}"
+region               = "{region}"
+deploy_key           = "{deploy_key}"
+deploy_ztgw          = true
+deploy_consumer      = true
+insecure_skip_verify = {"true" if insecure_skip_verify else "false"}
+
+gateway_name         = "{gateway_name}"
+location_name        = "{gateway_name}"
+availability_zones   = {json.dumps(zones, indent=2)}
+
+{iam_principals_block}
+client_id            = "{client_id}"
+client_secret        = "{client_secret}"
+vanity_domain        = "{vanity}"
+cloud                = "{cloud}"
+
+vpcs = {{
+{vpcs_config}}}
+"""
+
+    os.makedirs(target_dir, exist_ok=True)
+    with open(tfvars_file, "w") as f:
+        f.write(content)
+    os.chmod(tfvars_file, 0o600)
+
+    with open(CONFIG_CACHE, "w") as f:
+        json.dump({
+            "cloud_platform": "gcp",
+            "topology": topo_choice,
+            "deploy_mode": deploy_mode,
+            "scenario_dir": scenario_dir
+        }, f)
+
+    print(f"\n{GREEN}✓ Generated secure configuration for Google Cloud ({scenario_dir}):{RESET} {tfvars_file}")
+
+
+def configure_wizard():
+    banner()
+    print(f"{YELLOW}Interactive Configuration Wizard for GCP ZTGW{RESET}\n")
+
+    # Platform is fixed to GCP in this repository
+    platform = "gcp"
+
+    # 1. Select Deployment Mode
+    print(f"{BOLD}Select Deployment Mode:{RESET}")
+    print("  [1] Full Deployment   — Provision ZTGW + wire cloud consumer plumbing (Recommended)")
+    print(f"      {CYAN}• Deploys managed gateway in Zscaler and attaches your customer VPC in a single step.{RESET}")
+    print("  [2] ZTGW Only         — Provision ZTGW in Zscaler and output connection handle (IDG/Endpoint Service)")
+    print(f"      {CYAN}• Best for InfoSec teams creating central gateways without managing customer VPCs.{RESET}")
+    print("  [3] Consumer Only     — Connect an existing ZTGW to customer VPC(s)")
+    print(f"      {CYAN}• Best for App/Cloud teams connecting VPCs using an existing IDG or Endpoint Service.{RESET}")
+    print("  [4] Greenfield Sandbox— Deploy isolated POC test lab (VPC + NAT + VMs)")
+    print(f"      {CYAN}• Complete sandbox environment to test traffic exiting through Zscaler.{RESET}")
+    mode_choice = prompt_input("Enter selection (1, 2, 3, or 4)", default="1")
+
+    client_id = ""
+    client_secret = ""
+    vanity = ""
+    cloud = ""
+    used_insecure = False
+
+    if mode_choice in ("1", "2"):
+        # Zscaler OneAPI Credentials needed
+        print(f"\n{BOLD}Zscaler OneAPI Credentials (for native ZTC Provider){RESET}")
+        env_cid = os.environ.get("ZSCALER_CLIENT_ID")
+        env_sec = os.environ.get("ZSCALER_CLIENT_SECRET")
+        env_van = os.environ.get("ZSCALER_VANITY_DOMAIN")
+        env_cld = os.environ.get("ZSCALER_CLOUD", "zscaler")
+
+        if env_cid and env_sec and env_van:
+            print(f"{GREEN}✓ Detected Zscaler credentials in environment (ZSCALER_CLIENT_ID: {env_cid[:8]}...){RESET}")
+            ans = prompt_input("Use credentials from environment? (y/n)", default="y")
+            if ans.lower() in ("y", "yes"):
+                client_id, client_secret, vanity, cloud = env_cid, env_sec, env_van, env_cld
+
+        if not client_id:
+            vanity = prompt_input("Zscaler Vanity Domain (e.g. acme for acme.zslogin.net)")
+            clouds = ["zscaler", "zscalerbeta", "zscalerone", "zscalertwo", "zscalerthree"]
+            print(f"Available Clouds: {', '.join(clouds)}")
+            cloud = prompt_input("Zscaler Cloud", default="zscaler")
+            client_id = prompt_input("Zscaler Client ID")
+            client_secret = prompt_input("Zscaler Client Secret", secret=True)
+
+            cloud_norm = cloud.lower()
+            if cloud_norm.startswith("zscaler") and len(cloud_norm) > len("zscaler"):
+                suffix = cloud_norm[len("zscaler"):]
+                if suffix in ("beta", "one", "two", "three"):
+                    cloud = suffix
+
+            auth_valid, used_insecure = validate_oneapi_credentials(vanity, cloud, client_id, client_secret)
+            if not auth_valid and "--force" not in sys.argv:
+                print(f"{RED}✗ Pre-flight authentication check failed with Zscaler OneAPI. Aborting configuration.{RESET}")
+                print(f"{YELLOW}  (Pass --force to skip authentication check and write configuration anyway.){RESET}")
+                sys.exit(1)
+
+    configure_gcp(client_id, client_secret, vanity, cloud, insecure_skip_verify=used_insecure, deploy_mode=mode_choice)
+
+    print(f"Setup complete! You can now run:\n  {CYAN}./ztgw plan{RESET} or {CYAN}./ztgw apply{RESET}\n")
+
+
+def get_cloud_urls(cloud: str, vanity: str, login_domain_override: str = "") -> tuple:
+    cloud = cloud.lower()
+    login_domain_map = {
+        "beta": "zsloginbeta.net",
+        "zscalerbeta": "zsloginbeta.net",
+        "gov": "zidentitygov.net",
+        "zscalergov": "zidentitygov.net",
+        "govus": "zidentitygov.us",
+    }
+    api_cloud_map = {
+        "zscaler": "zscaler",
+        "production": "zscaler",
+        "zscalerone": "zscalerone",
+        "one": "zscalerone",
+        "zscalertwo": "zscalertwo",
+        "two": "zscalertwo",
+        "zscalerthree": "zscalerthree",
+        "three": "zscalerthree",
+        "zscloud": "zscloud",
+        "zscalerbeta": "zscalerbeta",
+        "beta": "zscalerbeta",
+        "zscalergov": "zscalergov",
+        "gov": "zscalergov",
+        "govus": "zscalergovus",
+    }
+    login_domain = login_domain_override or login_domain_map.get(cloud, "zslogin.net")
+    token_url = f"https://{vanity}.{login_domain}/oauth2/v1/token"
+    target_cloud = api_cloud_map.get(cloud, "zscaler")
+    base_url = f"https://connector.{target_cloud}.net/api/v1"
+    return token_url, base_url
+
+
+def fetch_oneapi_token(vanity: str, cloud: str, client_id: str, client_secret: str, insecure: bool = False) -> str:
+    token_url, _ = get_cloud_urls(cloud, vanity)
+    data = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }).encode("utf-8")
+    req = urllib.request.Request(token_url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+    ctx = build_ssl_context(insecure=insecure)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return body.get("access_token", "")
+    except Exception:
+        if insecure:
+            ctx_fb = build_ssl_context(insecure=True)
+            try:
+                with urllib.request.urlopen(req, context=ctx_fb, timeout=15) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    return body.get("access_token", "")
+            except Exception:
+                pass
+    return ""
+
+
+def run_terraform(action: str, target_cloud: str = ""):
+    check_terraform_installed()
+    banner()
+
+    platform_name, active_dir = get_active_cloud_dir(interactive=True, target_arg=target_cloud)
+    tfvars_file = os.path.join(active_dir, "terraform.tfvars")
+
+    if not os.path.exists(tfvars_file) and action != "configure":
+        print(f"\n{YELLOW}Warning: {tfvars_file} not found.{RESET}")
+        print(f"Run {CYAN}./ztgw configure{RESET} first to set up {platform_name.upper()}.\n")
+        sys.exit(1)
+
+    print(f"\n{CYAN}Target Platform:{RESET} {BOLD}{platform_name.upper()}{RESET} ({active_dir})\n")
+
+    # 1. Initialize if needed
+    if not os.path.exists(os.path.join(active_dir, ".terraform")):
+        print(f"--> Initializing Terraform modules and providers...")
+        subprocess.run(["terraform", f"-chdir={active_dir}", "init"], check=True)
+
+    # 2. Run action
+    cmd = ["terraform", f"-chdir={active_dir}", action]
+    if action == "apply":
+        cmd.append("-auto-approve")
+    elif action == "destroy":
+        print(f"{BOLD}Teardown Scope for {platform_name.upper()}:{RESET}")
+        print("  [1] Full Teardown — Destroy cloud consumer VPC plumbing AND deprovision ZTGW in Zscaler")
+        print("  [2] Consumer Only — Disconnect cloud VPC endpoints/routes (keep ZTGW active in Zscaler)")
+        print("  [3] Cancel")
+        scope = prompt_input("Enter selection (1, 2, or 3)", default="1")
+        if scope in ("3", "c", "cancel"):
+            print("Teardown cancelled.")
+            sys.exit(0)
+        elif scope == "2":
+            consumer_module = "module.nsi_consumer"
+            print(f"\n{CYAN}--> Tearing down consumer plumbing only ({consumer_module})...{RESET}")
+            cmd.extend(["-target", consumer_module, "-auto-approve"])
+        else:
+            confirm = input(f"\n{RED}{BOLD}Are you sure you want to completely destroy all GCP ZTGW and cloud resources? (yes/no): {RESET}")
+            if confirm.lower() not in ("yes", "y"):
+                print("Teardown cancelled.")
+                sys.exit(0)
+            cmd.append("-auto-approve")
+
+    env = os.environ.copy()
+    # Force Go binaries to use OS resolver (cgo)
+    env["GODEBUG"] = "netdns=cgo"
+    env["PYTHONUNBUFFERED"] = "1"
+    if os.path.exists(tfvars_file):
+        try:
+            with open(tfvars_file, "r") as f:
+                if "insecure_skip_verify = true" in f.read().lower():
+                    env["INSECURE_SKIP_VERIFY"] = "true"
+        except Exception:
+            pass
+
+    print(f"--> Executing: {' '.join(cmd)}\n", flush=True)
+    sys.stdout.flush()
+
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    except subprocess.CalledProcessError as e:
+        sys.exit(e.returncode)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        banner()
+        platform_name, _ = get_active_cloud_dir(interactive=False)
+        print(f"Active Platform: {CYAN}{platform_name.upper()}{RESET} (change via './ztgw configure')\n")
+        print("Usage: ./ztgw <command> [aws|gcp]\n")
+        print("Commands:")
+        print("  configure   Interactive setup wizard (Topology selection: Dedicated, Shared, Hub-and-Spoke)")
+        print("  plan        Run terraform plan [optional: aws|gcp]")
+        print("  apply       Provision ZTGW + consumer cloud plumbing in one shot [optional: aws|gcp]")
+        print("  destroy     Tear down consumer plumbing and deprovision ZTGW [optional: aws|gcp]")
+        print("  output      Show Terraform outputs [optional: aws|gcp]\n")
+        sys.exit(0)
+
+    cmd = sys.argv[1]
+    target_cloud = sys.argv[2] if len(sys.argv) > 2 else ""
+    if cmd == "configure":
+        configure_wizard()
+    elif cmd in ("plan", "apply", "destroy", "output"):
+        run_terraform(cmd, target_cloud=target_cloud)
+    else:
+        print(f"{RED}Unknown command: {cmd}. Run './ztgw help' for usage.{RESET}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
