@@ -1,0 +1,38 @@
+# Copy this file to terraform.tfvars and fill in the required values.
+
+# GCP project the example will build into.
+project_id = "your-gcp-project-id"
+
+region = "us-central1"
+zone   = "us-central1-a"
+
+# Naming prefix. Change to run more than one stack side by side.
+deploy_key = "ztgw-fullstack"
+
+# Intercept Deployment Group resource ID provided by Zscaler.
+intercept_deployment_group = "projects/<zscaler-project>/locations/global/interceptDeploymentGroups/<idg-name>"
+
+# Narrow this to a specific /32 (your IP) or your corp CIDR if you don't
+# want to rely on IAP TCP forwarding. Default = GCP's IAP tunnel range.
+# bastion_iap_source_ranges = ["35.235.240.0/20"]
+
+# EGRESS destination CIDRs to steer into ZTGW from the workload VM. Default
+# 0.0.0.0/0 forces every outbound flow through the NSI path (POV pattern);
+# narrow this if you only want to intercept specific targets.
+# workload_egress_destinations = ["0.0.0.0/0"]
+
+# Well-known GCP infrastructure ranges to bypass NSI. Defaults include IAP
+# TCP forwarding (35.235.240.0/20), GCP health checkers, and the
+# private/restricted googleapis endpoints so management traffic keeps
+# working even when the ZTGW dataplane isn't returning those flows.
+# Uncomment and extend if you need to add e.g. a peered admin network.
+# management_bypass_destinations = [
+#   "35.235.240.0/20", "35.191.0.0/16", "130.211.0.0/22",
+#   "199.36.153.8/30", "199.36.153.4/30",
+#   "10.99.0.0/16",  # peered admin — add your own
+# ]
+
+# Full override of the effective egress bypass list. Leave unset (recommended)
+# to use [network_cidr] ∪ management_bypass_destinations. Set to [] to
+# intercept everything (breaks IAP SSH).
+# egress_bypass_destinations = ["10.42.0.0/24"]
