@@ -1,3 +1,7 @@
+## 0.4.4 (Unreleased)
+SECURITY:
+* update: Cloud Function ZIP release (v0.1.3, pending publish) pinning `certifi` to 2026.10.18 so the function CA bundle no longer trusts the distrusted AAA Certificate Services and eMudhra emSign root CAs; also updates `cryptography`, `PyJWT`, `anyio`, `pydantic`, `requests`, `urllib3`, `functions-framework` and `starlette` to clear High/Critical CVEs (ZTW-22273)
+
 ## 0.4.3 (Aug 28, 2026)
 ENHANCEMENTS:
 * update: variable marketplace_image default updated to zs-cc-ga-2-08132026
